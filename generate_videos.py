@@ -12,7 +12,7 @@ from gradio_client import Client, handle_file
 from gradio_client.exceptions import AppError
 
 # ---------- ENV ----------
-TOKEN = None  # Fresh IP quota use karne ke liye anonymous
+TOKEN = None  # Fresh IP quota (anonymous)
 
 CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME", "")
 CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY", "")
@@ -36,17 +36,22 @@ FAILED_FILE = "failed_prompts.json"
 
 VIDEOS_PER_JOB = 1
 DURATION = 5.0
-TARGET_W = 512       # 9:16 vertical width
-TARGET_H = 768       # 9:16 vertical height
 MAX_RETRIES = 5
 WAIT_SECONDS = 10
+
+# 🔥 AUTOMATIC ASPECT RATIO CONFIG
+# LTX-2.5 ke liye width/height 32 se divisible hone chahiye
+ASPECT_CONFIG = {
+    "short": {"w": 512, "h": 768, "label": "9:16 Vertical (Shorts/Reels)"},
+    "long":  {"w": 736, "h": 416, "label": "16:9 Horizontal (YouTube Long)"},
+}
 
 for d in [SAVE_DIR, RAW_IMG_DIR, PROC_IMG_DIR]:
     os.makedirs(d, exist_ok=True)
 
 
 # =========================================================
-# 1. LOAD PROMPTS FROM CLOUDINARY
+# 1. LOAD PROMPTS
 # =========================================================
 def load_prompts():
     if PROMPTS_URL:
@@ -60,13 +65,20 @@ def load_prompts():
     if os.path.exists("prompts.txt"):
         with open("prompts.txt", "r", encoding="utf-8") as f:
             lines = [line.strip() for line in f if line.strip()]
-        return [{"block_id": f"b{i+1:02d}", "ltx_prompt": p} for i, p in enumerate(lines)]
+        return [{"block_id": f"b{i+1:02d}", "ltx_prompt": p, "video_type": "short"} for i, p in enumerate(lines)]
 
     print("❌ prompts.txt / PROMPTS_URL dono nahi mile!")
     return []
 
 
 PROMPTS = load_prompts()
+
+# Global fallback video_type (first prompt se)
+GLOBAL_VIDEO_TYPE = "short"
+if PROMPTS and isinstance(PROMPTS[0], dict):
+    GLOBAL_VIDEO_TYPE = PROMPTS[0].get("video_type", "short")
+
+print(f"🎞️ Detected video_type: {GLOBAL_VIDEO_TYPE} → {ASPECT_CONFIG.get(GLOBAL_VIDEO_TYPE, ASPECT_CONFIG['short'])}")
 
 
 # =========================================================
@@ -83,24 +95,26 @@ def make_client():
 
 
 # =========================================================
-# 3. DOWNLOAD + CROP/RESIZE + REMOVE "Made with AI" WATERMARK
+# 3. AUTO CROP + WATERMARK REMOVE
 # =========================================================
-def prepare_image_for_ltx(block_id, image_url):
+def prepare_image_for_ltx(block_id, image_url, video_type):
     """
-    1) Cloudinary URL se raw Bing image download karo
-    2) Top-right "Made with AI" badge trim karo (top 3% + right 10%)
-    3) Center crop karke 9:16 vertical banao
-    4) Exact 512x768 me resize karo
-    Returns processed local jpg path or None.
+    video_type ke hisaab se automatic crop:
+      - short -> 9:16 vertical (512x768)
+      - long  -> 16:9 horizontal (736x416)
+    Watermark "Made with AI" (top-right) trim bhi automatic.
     """
+    cfg = ASPECT_CONFIG.get(video_type, ASPECT_CONFIG["short"])
+    target_w, target_h = cfg["w"], cfg["h"]
+
     if not image_url or not str(image_url).startswith("http"):
         print(f"   ⚠️ [{block_id}] image URL nahi mila")
-        return None
+        return None, target_w, target_h
 
     raw_path = os.path.join(RAW_IMG_DIR, f"raw_{block_id}.jpg")
     proc_path = os.path.join(PROC_IMG_DIR, f"proc_{block_id}.jpg")
 
-    # --- Download raw image ---
+    # --- Download ---
     try:
         print(f"   🖼️ [{block_id}] Downloading Bing image...")
         r = requests.get(image_url, stream=True, timeout=60)
@@ -108,58 +122,54 @@ def prepare_image_for_ltx(block_id, image_url):
         with open(raw_path, "wb") as f:
             for chunk in r.iter_content(8192):
                 f.write(chunk)
-        print(f"   ✅ Raw saved: {raw_path} ({os.path.getsize(raw_path)/1024:.1f} KB)")
+        print(f"   ✅ Raw saved ({os.path.getsize(raw_path)/1024:.1f} KB)")
     except Exception as e:
-        print(f"   ❌ [{block_id}] image download fail: {str(e)[:150]}")
-        return None
+        print(f"   ❌ [{block_id}] download fail: {str(e)[:150]}")
+        return None, target_w, target_h
 
-    # --- Crop/Resize/Watermark remove ---
+    # --- Process: trim watermark + center crop + resize ---
     try:
         img = Image.open(raw_path).convert("RGB")
         w, h = img.size
-        print(f"   📐 Raw size: {w}x{h}")
+        print(f"   📐 Raw size: {w}x{h} | Target: {target_w}x{target_h} ({cfg['label']})")
 
-        # 1) Trim "Made with AI" badge (top-right corner)
-        trim_top = int(h * 0.03)     # 3% from top
-        trim_right = int(w * 0.10)   # 10% from right
-        left = 0
-        top = trim_top
-        right = w - trim_right
-        bottom = h
-        if right > left and bottom > top:
-            img = img.crop((left, top, right, bottom))
+        # 1) Trim "Made with AI" badge from top-right
+        trim_top = int(h * 0.03)
+        trim_right = int(w * 0.10)
+        if (w - trim_right) > 0 and (h - trim_top) > 0:
+            img = img.crop((0, trim_top, w - trim_right, h))
             w, h = img.size
             print(f"   ✂️ Watermark trim ke baad: {w}x{h}")
 
-        # 2) Center crop to 9:16 (target ratio TARGET_W / TARGET_H)
-        target_ratio = TARGET_W / TARGET_H
+        # 2) Center crop to target aspect ratio
+        target_ratio = target_w / target_h
         current_ratio = w / h
 
         if current_ratio > target_ratio:
-            # Too wide -> crop left & right
+            # Too wide -> crop left/right
             new_w = int(h * target_ratio)
             start_x = (w - new_w) // 2
             img = img.crop((start_x, 0, start_x + new_w, h))
         else:
-            # Too tall -> crop top & bottom
+            # Too tall -> crop top/bottom
             new_h = int(w / target_ratio)
             start_y = (h - new_h) // 2
             img = img.crop((0, start_y, w, start_y + new_h))
 
-        # 3) Resize exact 512x768
-        img = img.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
+        # 3) Resize to exact target
+        img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
         img.save(proc_path, format="JPEG", quality=95)
 
-        print(f"   ✅ Processed: {proc_path} ({TARGET_W}x{TARGET_H}, {os.path.getsize(proc_path)/1024:.1f} KB)")
-        return proc_path
+        print(f"   ✅ Auto-cropped: {proc_path} ({target_w}x{target_h}, {os.path.getsize(proc_path)/1024:.1f} KB)")
+        return proc_path, target_w, target_h
 
     except Exception as e:
-        print(f"   ❌ [{block_id}] image process fail: {str(e)[:150]}")
-        return None
+        print(f"   ❌ [{block_id}] process fail: {str(e)[:150]}")
+        return None, target_w, target_h
 
 
 # =========================================================
-# 4. UPLOAD VIDEO TO CLOUDINARY
+# 4. UPLOAD TO CLOUDINARY
 # =========================================================
 def upload_to_cloudinary(local_path, block_id):
     public_id = f"clips/{RUN_ID}/video_{block_id}"
@@ -208,22 +218,20 @@ def main():
         block_id = item.get("block_id", f"b{start_idx + i:02d}")
         prompt = item.get("ltx_prompt", "")
         image_url = item.get("avatar_image_url") or item.get("image_url")
+        video_type = item.get("video_type", GLOBAL_VIDEO_TYPE)
 
         if not prompt:
             print(f"⚠️ {block_id}: prompt khali — skip")
             failed_list.append(item)
             continue
 
-        print(f"\n🎬 Prompt {i}/{len(my_prompts)} — block: {block_id}")
-        print(f"   Prompt preview: {prompt[:120]}...")
+        print(f"\n🎬 Prompt {i}/{len(my_prompts)} — block: {block_id} | type: {video_type}")
 
-        # Prepare image (download + crop 9:16 + remove watermark + resize 512x768)
-        proc_img_path = prepare_image_for_ltx(block_id, image_url)
+        # Automatic crop based on video_type
+        proc_img_path, target_w, target_h = prepare_image_for_ltx(block_id, image_url, video_type)
 
-        if proc_img_path:
-            print(f"   🎯 Mode: IMAGE-TO-VIDEO (512x768 prepared)")
-        else:
-            print(f"   ⚠️ Image nahi mili — skip (kyunki i2v ke liye image zaroori hai)")
+        if not proc_img_path:
+            print(f"   ⚠️ Image prepare fail — skip")
             failed_list.append(item)
             continue
 
@@ -231,13 +239,13 @@ def main():
 
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                print(f"⏳ Try {attempt}/{MAX_RETRIES} — {DURATION}s at {TARGET_W}x{TARGET_H}...")
+                print(f"⏳ Try {attempt}/{MAX_RETRIES} — {DURATION}s at {target_w}x{target_h}...")
 
                 result = client.predict(
                     prompt=prompt,
-                    image_path=handle_file(proc_img_path),   # 🔥 handle_file + 512x768
-                    height=TARGET_H,
-                    width=TARGET_W,
+                    image_path=handle_file(proc_img_path),
+                    height=target_h,
+                    width=target_w,
                     duration_s=DURATION,
                     seed=42,
                     decoder="conv",
@@ -247,7 +255,6 @@ def main():
                     api_name="/run",
                 )
 
-                # LTX-2.5 returns [video_data, enhanced_prompt, seed_used, length_generated]
                 video_data = result[0] if isinstance(result, (list, tuple)) else result
                 video_path = video_data["video"] if isinstance(video_data, dict) else video_data
 
