@@ -7,12 +7,12 @@ import math
 import requests
 import cloudinary
 import cloudinary.uploader
-from gradio_client import Client
+from PIL import Image
+from gradio_client import Client, handle_file
 from gradio_client.exceptions import AppError
 
 # ---------- ENV ----------
-# Fresh IP quota use karne ke liye token OFF (anonymous)
-TOKEN = None
+TOKEN = None  # Fresh IP quota use karne ke liye anonymous
 
 CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME", "")
 CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY", "")
@@ -30,19 +30,23 @@ cloudinary.config(
 # ---------- CONFIG ----------
 WORKER_URL = "Lightricks/LTX-2.5"
 SAVE_DIR = "generated_videos"
-IMG_DIR = "input_images"
+RAW_IMG_DIR = "input_images"
+PROC_IMG_DIR = "processed_images"
 FAILED_FILE = "failed_prompts.json"
-VIDEOS_PER_JOB = 1          # 1 job = 1 prompt = 1 fresh IP
+
+VIDEOS_PER_JOB = 1
 DURATION = 5.0
+TARGET_W = 512       # 9:16 vertical width
+TARGET_H = 768       # 9:16 vertical height
 MAX_RETRIES = 5
 WAIT_SECONDS = 10
 
-os.makedirs(SAVE_DIR, exist_ok=True)
-os.makedirs(IMG_DIR, exist_ok=True)
+for d in [SAVE_DIR, RAW_IMG_DIR, PROC_IMG_DIR]:
+    os.makedirs(d, exist_ok=True)
 
 
 # =========================================================
-# 1. LOAD PROMPTS (Cloudinary JSON)
+# 1. LOAD PROMPTS FROM CLOUDINARY
 # =========================================================
 def load_prompts():
     if PROMPTS_URL:
@@ -79,34 +83,78 @@ def make_client():
 
 
 # =========================================================
-# 3. IMAGE DOWNLOAD (Cloudinary URL → local file for LTX i2v)
+# 3. DOWNLOAD + CROP/RESIZE + REMOVE "Made with AI" WATERMARK
 # =========================================================
-def download_image_for_i2v(block_id, image_url):
+def prepare_image_for_ltx(block_id, image_url):
     """
-    LTX-2.5 image_path param ko local file path chahiye.
-    Cloudinary URL se download karke local path return karta hai.
+    1) Cloudinary URL se raw Bing image download karo
+    2) Top-right "Made with AI" badge trim karo (top 3% + right 10%)
+    3) Center crop karke 9:16 vertical banao
+    4) Exact 512x768 me resize karo
+    Returns processed local jpg path or None.
     """
     if not image_url or not str(image_url).startswith("http"):
-        print(f"   ⚠️ [{block_id}] koi image URL nahi — text-to-video fallback")
+        print(f"   ⚠️ [{block_id}] image URL nahi mila")
         return None
 
-    local_img = os.path.join(IMG_DIR, f"img_{block_id}.jpg")
+    raw_path = os.path.join(RAW_IMG_DIR, f"raw_{block_id}.jpg")
+    proc_path = os.path.join(PROC_IMG_DIR, f"proc_{block_id}.jpg")
+
+    # --- Download raw image ---
     try:
-        print(f"   🖼️ [{block_id}] Downloading image for i2v...")
-        print(f"      URL: {image_url[:100]}...")
+        print(f"   🖼️ [{block_id}] Downloading Bing image...")
         r = requests.get(image_url, stream=True, timeout=60)
         r.raise_for_status()
-        with open(local_img, "wb") as f:
+        with open(raw_path, "wb") as f:
             for chunk in r.iter_content(8192):
                 f.write(chunk)
-        size_kb = os.path.getsize(local_img) / 1024
-        if size_kb < 1:
-            print(f"   ⚠️ [{block_id}] image file bahut chhoti ({size_kb:.2f} KB)")
-            return None
-        print(f"   ✅ [{block_id}] Image saved: {local_img} ({size_kb:.1f} KB)")
-        return local_img
+        print(f"   ✅ Raw saved: {raw_path} ({os.path.getsize(raw_path)/1024:.1f} KB)")
     except Exception as e:
-        print(f"   ⚠️ [{block_id}] image download fail: {str(e)[:150]}")
+        print(f"   ❌ [{block_id}] image download fail: {str(e)[:150]}")
+        return None
+
+    # --- Crop/Resize/Watermark remove ---
+    try:
+        img = Image.open(raw_path).convert("RGB")
+        w, h = img.size
+        print(f"   📐 Raw size: {w}x{h}")
+
+        # 1) Trim "Made with AI" badge (top-right corner)
+        trim_top = int(h * 0.03)     # 3% from top
+        trim_right = int(w * 0.10)   # 10% from right
+        left = 0
+        top = trim_top
+        right = w - trim_right
+        bottom = h
+        if right > left and bottom > top:
+            img = img.crop((left, top, right, bottom))
+            w, h = img.size
+            print(f"   ✂️ Watermark trim ke baad: {w}x{h}")
+
+        # 2) Center crop to 9:16 (target ratio TARGET_W / TARGET_H)
+        target_ratio = TARGET_W / TARGET_H
+        current_ratio = w / h
+
+        if current_ratio > target_ratio:
+            # Too wide -> crop left & right
+            new_w = int(h * target_ratio)
+            start_x = (w - new_w) // 2
+            img = img.crop((start_x, 0, start_x + new_w, h))
+        else:
+            # Too tall -> crop top & bottom
+            new_h = int(w / target_ratio)
+            start_y = (h - new_h) // 2
+            img = img.crop((0, start_y, w, start_y + new_h))
+
+        # 3) Resize exact 512x768
+        img = img.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
+        img.save(proc_path, format="JPEG", quality=95)
+
+        print(f"   ✅ Processed: {proc_path} ({TARGET_W}x{TARGET_H}, {os.path.getsize(proc_path)/1024:.1f} KB)")
+        return proc_path
+
+    except Exception as e:
+        print(f"   ❌ [{block_id}] image process fail: {str(e)[:150]}")
         return None
 
 
@@ -146,7 +194,6 @@ def main():
 
     print(f"🔁 Job {machine_id}/{total_jobs} | Prompts: {len(my_prompts)} | RUN_ID: {RUN_ID}")
 
-    # IP log for debugging
     try:
         ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
         print(f"🌐 Job IP: {ip}")
@@ -170,24 +217,27 @@ def main():
         print(f"\n🎬 Prompt {i}/{len(my_prompts)} — block: {block_id}")
         print(f"   Prompt preview: {prompt[:120]}...")
 
-        # Image download for image-to-video
-        image_path = download_image_for_i2v(block_id, image_url)
-        if image_path:
-            print(f"   🎯 Mode: IMAGE-TO-VIDEO (image_path set)")
+        # Prepare image (download + crop 9:16 + remove watermark + resize 512x768)
+        proc_img_path = prepare_image_for_ltx(block_id, image_url)
+
+        if proc_img_path:
+            print(f"   🎯 Mode: IMAGE-TO-VIDEO (512x768 prepared)")
         else:
-            print(f"   🎯 Mode: TEXT-TO-VIDEO (no image)")
+            print(f"   ⚠️ Image nahi mili — skip (kyunki i2v ke liye image zaroori hai)")
+            failed_list.append(item)
+            continue
 
         success = False
 
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                print(f"⏳ Try {attempt}/{MAX_RETRIES} — {DURATION}s at 768x512 (image_path={'SET' if image_path else 'None'})...")
+                print(f"⏳ Try {attempt}/{MAX_RETRIES} — {DURATION}s at {TARGET_W}x{TARGET_H}...")
 
                 result = client.predict(
                     prompt=prompt,
-                    image_path=image_path,        # 🔥 i2v: image_path = local image file
-                    height=768,
-                    width=512,
+                    image_path=handle_file(proc_img_path),   # 🔥 handle_file + 512x768
+                    height=TARGET_H,
+                    width=TARGET_W,
                     duration_s=DURATION,
                     seed=42,
                     decoder="conv",
@@ -197,7 +247,7 @@ def main():
                     api_name="/run",
                 )
 
-                # LTX-2.5 returns: [video_data, enhanced_prompt, seed_used, length_generated]
+                # LTX-2.5 returns [video_data, enhanced_prompt, seed_used, length_generated]
                 video_data = result[0] if isinstance(result, (list, tuple)) else result
                 video_path = video_data["video"] if isinstance(video_data, dict) else video_data
 
@@ -209,7 +259,6 @@ def main():
                 video_count += 1
                 print(f"🎉 Save: {filename}")
 
-                # Cloudinary upload
                 try:
                     url = upload_to_cloudinary(filename, block_id)
                     print(f"☁️ Cloudinary: {url}")
@@ -221,14 +270,14 @@ def main():
 
             except AppError as e:
                 err = str(e).lower()
-                print(f"⚠️ AppError (Try {attempt}/{MAX_RETRIES}): {str(e)[:130]}")
+                print(f"⚠️ AppError (Try {attempt}/{MAX_RETRIES}): {str(e)[:150]}")
                 if "runs limit" in err or "quota" in err or "zerogpu" in err or "capacity" in err:
                     print("⏸️ Runs/Quota limit on this IP — next attempt...")
                 if attempt < MAX_RETRIES:
                     time.sleep(WAIT_SECONDS)
 
             except Exception as e:
-                print(f"❌ Error (Try {attempt}/{MAX_RETRIES}): {str(e)[:130]}")
+                print(f"❌ Error (Try {attempt}/{MAX_RETRIES}): {str(e)[:150]}")
                 if attempt < MAX_RETRIES:
                     time.sleep(WAIT_SECONDS)
 
@@ -238,7 +287,6 @@ def main():
 
         time.sleep(2)
 
-    # ---------- SAVE FAILED PROMPTS ----------
     if failed_list:
         with open(FAILED_FILE, "w", encoding="utf-8") as f:
             json.dump(failed_list, f, ensure_ascii=False, indent=2)
