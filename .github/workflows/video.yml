@@ -69,6 +69,7 @@ jobs:
 
       - name: Generate videos
         env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
@@ -136,7 +137,7 @@ jobs:
         with:
           pattern: failed-prompts-*
           path: failed
-          merge-multiple: true
+          # 🔥 merge-multiple hata diya — har job ka failed_prompts.json alag folder me aayega
         continue-on-error: true
 
       - name: Merge failed prompts and trigger next round
@@ -152,7 +153,9 @@ jobs:
           python3 -c '
           import os, glob, json, cloudinary, cloudinary.uploader, requests
 
-          files = glob.glob("failed/**/failed_prompts.json", recursive=True) + glob.glob("failed/failed_prompts.json")
+          files = glob.glob("failed/**/failed_prompts.json", recursive=True)
+          print(f"🔎 Failed files mile: {len(files)}")
+
           merged = []
           seen = set()
           for f in files:
