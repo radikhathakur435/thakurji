@@ -39,20 +39,16 @@ DURATION = 5.0
 MAX_RETRIES = 5
 WAIT_SECONDS = 10
 
-# 🔥 AUTOMATIC ASPECT RATIO CONFIG
-# LTX-2.5 ke liye width/height 32 se divisible hone chahiye
+# 🔥 LTX-2.5 min dimension = 512 (width/height must be >= 512 and div by 32)
 ASPECT_CONFIG = {
     "short": {"w": 512, "h": 768, "label": "9:16 Vertical (Shorts/Reels)"},
-    "long":  {"w": 736, "h": 416, "label": "16:9 Horizontal (YouTube Long)"},
+    "long":  {"w": 1024, "h": 576, "label": "16:9 Horizontal (YouTube Long)"},  # fixed >=512
 }
 
 for d in [SAVE_DIR, RAW_IMG_DIR, PROC_IMG_DIR]:
     os.makedirs(d, exist_ok=True)
 
 
-# =========================================================
-# 1. LOAD PROMPTS
-# =========================================================
 def load_prompts():
     if PROMPTS_URL:
         print(f"⬇️ Prompts download: {PROMPTS_URL}")
@@ -73,7 +69,6 @@ def load_prompts():
 
 PROMPTS = load_prompts()
 
-# Global fallback video_type (first prompt se)
 GLOBAL_VIDEO_TYPE = "short"
 if PROMPTS and isinstance(PROMPTS[0], dict):
     GLOBAL_VIDEO_TYPE = PROMPTS[0].get("video_type", "short")
@@ -81,9 +76,6 @@ if PROMPTS and isinstance(PROMPTS[0], dict):
 print(f"🎞️ Detected video_type: {GLOBAL_VIDEO_TYPE} → {ASPECT_CONFIG.get(GLOBAL_VIDEO_TYPE, ASPECT_CONFIG['short'])}")
 
 
-# =========================================================
-# 2. CLIENT INIT
-# =========================================================
 def make_client():
     for attempt in range(1, 4):
         try:
@@ -94,16 +86,7 @@ def make_client():
     raise RuntimeError("Client banane me fail ho gaya")
 
 
-# =========================================================
-# 3. AUTO CROP + WATERMARK REMOVE
-# =========================================================
 def prepare_image_for_ltx(block_id, image_url, video_type):
-    """
-    video_type ke hisaab se automatic crop:
-      - short -> 9:16 vertical (512x768)
-      - long  -> 16:9 horizontal (736x416)
-    Watermark "Made with AI" (top-right) trim bhi automatic.
-    """
     cfg = ASPECT_CONFIG.get(video_type, ASPECT_CONFIG["short"])
     target_w, target_h = cfg["w"], cfg["h"]
 
@@ -114,7 +97,6 @@ def prepare_image_for_ltx(block_id, image_url, video_type):
     raw_path = os.path.join(RAW_IMG_DIR, f"raw_{block_id}.jpg")
     proc_path = os.path.join(PROC_IMG_DIR, f"proc_{block_id}.jpg")
 
-    # --- Download ---
     try:
         print(f"   🖼️ [{block_id}] Downloading Bing image...")
         r = requests.get(image_url, stream=True, timeout=60)
@@ -127,13 +109,12 @@ def prepare_image_for_ltx(block_id, image_url, video_type):
         print(f"   ❌ [{block_id}] download fail: {str(e)[:150]}")
         return None, target_w, target_h
 
-    # --- Process: trim watermark + center crop + resize ---
     try:
         img = Image.open(raw_path).convert("RGB")
         w, h = img.size
         print(f"   📐 Raw size: {w}x{h} | Target: {target_w}x{target_h} ({cfg['label']})")
 
-        # 1) Trim "Made with AI" badge from top-right
+        # Trim "Made with AI" badge from top-right
         trim_top = int(h * 0.03)
         trim_right = int(w * 0.10)
         if (w - trim_right) > 0 and (h - trim_top) > 0:
@@ -141,22 +122,19 @@ def prepare_image_for_ltx(block_id, image_url, video_type):
             w, h = img.size
             print(f"   ✂️ Watermark trim ke baad: {w}x{h}")
 
-        # 2) Center crop to target aspect ratio
+        # Center crop to target aspect ratio
         target_ratio = target_w / target_h
         current_ratio = w / h
 
         if current_ratio > target_ratio:
-            # Too wide -> crop left/right
             new_w = int(h * target_ratio)
             start_x = (w - new_w) // 2
             img = img.crop((start_x, 0, start_x + new_w, h))
         else:
-            # Too tall -> crop top/bottom
             new_h = int(w / target_ratio)
             start_y = (h - new_h) // 2
             img = img.crop((0, start_y, w, start_y + new_h))
 
-        # 3) Resize to exact target
         img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
         img.save(proc_path, format="JPEG", quality=95)
 
@@ -168,9 +146,6 @@ def prepare_image_for_ltx(block_id, image_url, video_type):
         return None, target_w, target_h
 
 
-# =========================================================
-# 4. UPLOAD TO CLOUDINARY
-# =========================================================
 def upload_to_cloudinary(local_path, block_id):
     public_id = f"clips/{RUN_ID}/video_{block_id}"
     result = cloudinary.uploader.upload(
@@ -182,9 +157,6 @@ def upload_to_cloudinary(local_path, block_id):
     return result["secure_url"]
 
 
-# =========================================================
-# 5. MAIN
-# =========================================================
 def main():
     machine_id = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 
@@ -227,7 +199,6 @@ def main():
 
         print(f"\n🎬 Prompt {i}/{len(my_prompts)} — block: {block_id} | type: {video_type}")
 
-        # Automatic crop based on video_type
         proc_img_path, target_w, target_h = prepare_image_for_ltx(block_id, image_url, video_type)
 
         if not proc_img_path:
