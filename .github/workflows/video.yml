@@ -20,6 +20,7 @@ on:
 jobs:
   setup:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       matrix: ${{ steps.calc.outputs.matrix }}
     steps:
@@ -110,6 +111,7 @@ jobs:
   generate:
     needs: setup
     runs-on: ubuntu-latest
+    timeout-minutes: 5          # 🔥 पूरा generate job max 5 minute
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -139,7 +141,9 @@ jobs:
 
   collect_and_retry:
     needs: generate
+    if: always()               # 🔥 generate timeout/fail ho tab bhi chalega
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
 
@@ -150,18 +154,19 @@ jobs:
       - name: Install dependencies
         run: pip install requests cloudinary
 
-      - name: Merge failed prompts from Cloudinary and trigger next round
+      - name: Merge missing/failed prompts from Cloudinary and trigger next round
         env:
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          PROMPTS_URL: ${{ inputs.prompts_url }}
           RUN_ID: ${{ inputs.run_id }}
           RETRY_ROUND: ${{ inputs.retry_round }}
           GH_PAT: ${{ secrets.GH_PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python3 -c '
-          import os, json, cloudinary, cloudinary.api, cloudinary.uploader, requests
+          import os, json, urllib.request, cloudinary, cloudinary.api, cloudinary.uploader, requests
 
           cloudinary.config(
               cloud_name=os.environ["CLOUDINARY_CLOUD_NAME"],
@@ -172,33 +177,64 @@ jobs:
 
           run_id = os.environ["RUN_ID"]
           retry_round = os.environ.get("RETRY_ROUND", "0")
+          prompts_url = os.environ["PROMPTS_URL"]
 
-          prefix = f"ltx_failed/{run_id}_"
+          # 1. Original prompts load karo
+          req = urllib.request.Request(prompts_url, headers={"User-Agent": "Mozilla/5.0"})
+          with urllib.request.urlopen(req, timeout=60) as resp:
+              all_prompts = json.loads(resp.read().decode("utf-8"))
+
+          MAX_JOBS_PER_RUN = 250
+          chunk = all_prompts[:MAX_JOBS_PER_RUN]
+
+          # 2. Cloudinary pe already generated clips dekho
           res = cloudinary.api.resources(
-              resource_type="raw",
+              resource_type="video",
               type="upload",
-              prefix=prefix,
+              prefix=f"clips/{run_id}/",
               max_results=500,
           )
+          done_ids = set()
+          for item in res.get("resources", []):
+              fname = item["public_id"].split("/")[-1]
+              if fname.startswith("video_"):
+                  done_ids.add(fname.replace("video_", ""))
 
+          print(f"☁️ Already generated in Cloudinary: {len(done_ids)} clips")
+
+          # 3. Jo missing hain (timeout/fail/cancel hue) unhe collect karo
           merged = []
           seen = set()
+          for job in chunk:
+              bid = job.get("block_id") if isinstance(job, dict) else str(job)
+              if bid and bid not in done_ids and bid not in seen:
+                  seen.add(bid)
+                  merged.append(job)
+
+          # 4. Agar failed_prompts.json bhi upload hua tha to merge karo
+          res_f = cloudinary.api.resources(
+              resource_type="raw",
+              type="upload",
+              prefix=f"ltx_failed/{run_id}_",
+              max_results=500,
+          )
           suffix = f"_round_{retry_round}"
-          for item in res.get("resources", []):
+          for item in res_f.get("resources", []):
               if not item["public_id"].endswith(suffix):
                   continue
               try:
                   data = json.loads(requests.get(item["secure_url"], timeout=30).text)
                   for job in data:
-                      key = job.get("block_id") if isinstance(job, dict) else str(job)
-                      if key not in seen:
-                          seen.add(key)
+                      bid = job.get("block_id") if isinstance(job, dict) else str(job)
+                      if bid and bid not in done_ids and bid not in seen:
+                          seen.add(bid)
                           merged.append(job)
               except Exception as e:
                   print("Skip", item["public_id"], e)
 
-          print(f"🔎 Total merged failed prompts: {len(merged)}")
-          if len(merged) == 0:
+          print(f"🔎 Missing/failed prompts for retry: {len(merged)} -> {[j.get('block_id') for j in merged if isinstance(j, dict)]}")
+
+          if not merged:
               print("🎉 Sab clips ban gayi! Koi failed prompt nahi bacha.")
               raise SystemExit(0)
 
