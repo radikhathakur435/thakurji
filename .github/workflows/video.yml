@@ -45,11 +45,11 @@ jobs:
           GH_PAT: ${{ secrets.GH_PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          python3 -c '
+          python3 << 'PYEOF'
           import json, math, os, time, urllib.request, cloudinary, cloudinary.uploader, requests
 
           VIDEOS_PER_JOB = 1
-          MAX_JOBS_PER_RUN = 250   # GitHub 256 limit ke andar safety
+          MAX_JOBS_PER_RUN = 250
 
           url = os.environ["PROMPTS_URL"]
           req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -63,7 +63,8 @@ jobs:
           total_jobs = max(1, math.ceil(len(chunk) / VIDEOS_PER_JOB))
           machines = list(range(1, total_jobs + 1))
 
-          print(f"Round ${{ inputs.retry_round }} | Total Prompts: {total_prompts} | This chunk: {len(chunk)} | Next chunk remaining: {len(remaining)}")
+          retry_round = os.environ.get("RETRY_ROUND", "0")
+          print(f"Round {retry_round} | Total Prompts: {total_prompts} | This chunk: {len(chunk)} | Next chunk remaining: {len(remaining)}")
 
           if remaining:
               run_id = os.environ["RUN_ID"]
@@ -96,7 +97,7 @@ jobs:
                       "inputs": {
                           "prompts_url": next_url,
                           "run_id": run_id,
-                          "retry_round": str(os.environ.get("RETRY_ROUND", "0")),
+                          "retry_round": str(retry_round),
                       },
                   }
                   r = requests.post(api, headers=headers, json=payload, timeout=60)
@@ -106,7 +107,7 @@ jobs:
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps(machines)}\n")
-          '
+          PYEOF
 
   generate:
     needs: setup
@@ -165,7 +166,7 @@ jobs:
           GH_PAT: ${{ secrets.GH_PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          python3 -c '
+          python3 << 'PYEOF'
           import os, json, urllib.request, cloudinary, cloudinary.api, cloudinary.uploader, requests
 
           cloudinary.config(
@@ -232,7 +233,8 @@ jobs:
               except Exception as e:
                   print("Skip", item["public_id"], e)
 
-          print(f"🔎 Missing/failed prompts for retry: {len(merged)} -> {[j.get('block_id') for j in merged if isinstance(j, dict)]}")
+          missing_ids = [j.get("block_id") for j in merged if isinstance(j, dict)]
+          print(f"🔎 Missing/failed prompts for retry: {len(merged)} -> {missing_ids}")
 
           if not merged:
               print("🎉 Sab clips ban gayi! Koi failed prompt nahi bacha.")
@@ -279,4 +281,4 @@ jobs:
           if r.status_code not in (200, 204):
               raise SystemExit(1)
           print(f"✅ Round {next_round} triggered with {len(merged)} failed prompts!")
-          '
+          PYEOF
