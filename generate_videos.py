@@ -19,6 +19,7 @@ CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY", "")
 CLOUDINARY_API_SECRET = os.environ.get("CLOUDINARY_API_SECRET", "")
 PROMPTS_URL = os.environ.get("PROMPTS_URL", "").strip()
 RUN_ID = os.environ.get("RUN_ID", "run_unknown")
+RETRY_ROUND = os.environ.get("RETRY_ROUND", "0").strip()
 
 cloudinary.config(
     cloud_name=CLOUDINARY_CLOUD_NAME,
@@ -157,6 +158,22 @@ def upload_to_cloudinary(local_path, block_id):
     return result["secure_url"]
 
 
+def upload_failed_to_cloudinary(failed_list, machine_id):
+    if not failed_list:
+        return
+    public_id = f"ltx_failed/{RUN_ID}_machine_{machine_id}_round_{RETRY_ROUND}"
+    try:
+        cloudinary.uploader.upload(
+            json.dumps(failed_list, ensure_ascii=False).encode("utf-8"),
+            resource_type="raw",
+            public_id=public_id,
+            overwrite=True,
+        )
+        print(f"☁️ Failed prompts uploaded to Cloudinary: {public_id}")
+    except Exception as ce:
+        print(f"⚠️ Cloudinary failed-prompts upload error: {str(ce)[:150]}")
+
+
 def main():
     machine_id = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 
@@ -174,7 +191,7 @@ def main():
     end_idx = min(start_idx + VIDEOS_PER_JOB, len(PROMPTS))
     my_prompts = PROMPTS[start_idx:end_idx]
 
-    print(f"🔁 Job {machine_id}/{total_jobs} | Prompts: {len(my_prompts)} | RUN_ID: {RUN_ID}")
+    print(f"🔁 Job {machine_id}/{total_jobs} | Prompts: {len(my_prompts)} | RUN_ID: {RUN_ID} | ROUND: {RETRY_ROUND}")
 
     try:
         ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
@@ -241,7 +258,7 @@ def main():
                     url = upload_to_cloudinary(filename, block_id)
                     print(f"☁️ Cloudinary: {url}")
                 except Exception as ce:
-                    print(f"⚠️ Cloudinary upload fail ({block_id}): {str(ce)[:150]}")
+                    raise RuntimeError(f"Cloudinary upload fail ({block_id}): {str(ce)[:150]}")
 
                 success = True
                 break
@@ -260,7 +277,7 @@ def main():
                     time.sleep(WAIT_SECONDS)
 
         if not success:
-            print(f"⏭️ {block_id} 5 baar fail — skip, failed list me")
+            print(f"⏭️ {block_id} {MAX_RETRIES} baar fail — skip, failed list me")
             failed_list.append(item)
 
         time.sleep(2)
@@ -269,6 +286,7 @@ def main():
         with open(FAILED_FILE, "w", encoding="utf-8") as f:
             json.dump(failed_list, f, ensure_ascii=False, indent=2)
         print(f"\n📝 {len(failed_list)} failed prompts saved in {FAILED_FILE}")
+        upload_failed_to_cloudinary(failed_list, machine_id)
 
     print(f"\n✅ Job {machine_id} complete: {video_count}/{len(my_prompts)} videos")
 
