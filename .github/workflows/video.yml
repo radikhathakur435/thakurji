@@ -137,47 +137,6 @@ jobs:
           RETRY_ROUND: ${{ inputs.retry_round }}
         run: python generate_videos.py ${{ matrix.machine_id }}
 
-      - name: Upload videos artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: videos-job-${{ matrix.machine_id }}
-          path: generated_videos/
-          if-no-files-found: ignore
-
-      - name: Upload failed prompts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: failed-prompts-${{ matrix.machine_id }}
-          path: failed_prompts.json
-          if-no-files-found: ignore
-
-  merge_videos:
-    needs: generate
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all videos
-        uses: actions/download-artifact@v4
-        with:
-          pattern: videos-job-*
-          path: all_videos
-          merge-multiple: true
-        continue-on-error: true
-
-      - name: Create ZIP
-        run: |
-          if [ -d all_videos ]; then
-            cd all_videos
-            zip -r ../all_videos_round${{ inputs.retry_round }}.zip . || true
-          fi
-
-      - name: Upload ZIP artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: videos-zip-round-${{ inputs.retry_round }}
-          path: all_videos_round${{ inputs.retry_round }}.zip
-          if-no-files-found: ignore
-
   collect_and_retry:
     needs: generate
     runs-on: ubuntu-latest
@@ -191,14 +150,7 @@ jobs:
       - name: Install dependencies
         run: pip install requests cloudinary
 
-      - name: Download all failed prompts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: failed-prompts-*
-          path: failed
-        continue-on-error: true
-
-      - name: Merge failed prompts and trigger next round
+      - name: Merge failed prompts from Cloudinary and trigger next round
         env:
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
@@ -209,36 +161,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python3 -c '
-          import os, glob, json, cloudinary, cloudinary.uploader, requests
-
-          files = glob.glob("failed/**/failed_prompts.json", recursive=True)
-          print(f"🔎 Failed files mile: {len(files)}")
-
-          merged = []
-          seen = set()
-          for f in files:
-              try:
-                  data = json.load(open(f, "r", encoding="utf-8"))
-                  for item in data:
-                      key = item.get("block_id") if isinstance(item, dict) else str(item)
-                      if key not in seen:
-                          seen.add(key)
-                          merged.append(item)
-              except Exception as e:
-                  print("Skip file", f, e)
-
-          print(f"🔎 Total merged failed prompts: {len(merged)}")
-          if len(merged) == 0:
-              print("🎉 Sab clips ban gayi! Koi failed prompt nahi bacha.")
-              raise SystemExit(0)
-
-          round_now = int(os.environ.get("RETRY_ROUND", "0"))
-          if round_now >= 15:
-              print("⚠️ Max 15 retry rounds reached. Remaining failed:", len(merged))
-              raise SystemExit(0)
-
-          next_round = round_now + 1
-          run_id = os.environ["RUN_ID"]
+          import os, json, cloudinary, cloudinary.api, cloudinary.uploader, requests
 
           cloudinary.config(
               cloud_name=os.environ["CLOUDINARY_CLOUD_NAME"],
@@ -246,13 +169,53 @@ jobs:
               api_secret=os.environ["CLOUDINARY_API_SECRET"],
               secure=True,
           )
-          res = cloudinary.uploader.upload(
+
+          run_id = os.environ["RUN_ID"]
+          retry_round = os.environ.get("RETRY_ROUND", "0")
+
+          prefix = f"ltx_failed/{run_id}_"
+          res = cloudinary.api.resources(
+              resource_type="raw",
+              type="upload",
+              prefix=prefix,
+              max_results=500,
+          )
+
+          merged = []
+          seen = set()
+          suffix = f"_round_{retry_round}"
+          for item in res.get("resources", []):
+              if not item["public_id"].endswith(suffix):
+                  continue
+              try:
+                  data = json.loads(requests.get(item["secure_url"], timeout=30).text)
+                  for job in data:
+                      key = job.get("block_id") if isinstance(job, dict) else str(job)
+                      if key not in seen:
+                          seen.add(key)
+                          merged.append(job)
+              except Exception as e:
+                  print("Skip", item["public_id"], e)
+
+          print(f"🔎 Total merged failed prompts: {len(merged)}")
+          if len(merged) == 0:
+              print("🎉 Sab clips ban gayi! Koi failed prompt nahi bacha.")
+              raise SystemExit(0)
+
+          round_now = int(retry_round)
+          if round_now >= 15:
+              print("⚠️ Max 15 retry rounds reached. Remaining failed:", len(merged))
+              raise SystemExit(0)
+
+          next_round = round_now + 1
+
+          up_res = cloudinary.uploader.upload(
               json.dumps(merged, ensure_ascii=False).encode("utf-8"),
               resource_type="raw",
               public_id=f"prompts/{run_id}_retry_{next_round}",
               overwrite=True,
           )
-          retry_url = res["secure_url"]
+          retry_url = up_res["secure_url"]
           print("☁️ Retry prompts URL:", retry_url)
 
           token = os.environ.get("GH_PAT", "").strip()
